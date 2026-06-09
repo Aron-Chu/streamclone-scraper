@@ -1,0 +1,10 @@
+.env
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+venv/
+/data/
+camoufox-profile/
+chrome-profile/
+*.log
