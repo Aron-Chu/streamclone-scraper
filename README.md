@@ -1,6 +1,6 @@
 # Streamclone Scraper
 
-Optional browser scraping microservice for [Streamclone](https://github.com/YOUR_GITHUB_USER/streamclone) analytics (TwitchTracker viewer charts). Firecrawl-compatible `POST /v2/scrape` API with Camoufox/Chromium/CDP.
+Optional browser scraping microservice for [Streamclone](https://github.com/Aron-Chu/streamclone) analytics (TwitchTracker viewer charts). Firecrawl-compatible `POST /v2/scrape` API with Camoufox/Chromium/CDP.
 
 ## Clone layout
 
