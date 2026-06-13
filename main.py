@@ -1,15 +1,19 @@
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import logging
 import datetime
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -17,6 +21,34 @@ from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
 from bs4 import BeautifulSoup
 from markdownify import markdownify as md
+
+from browser_pool import CamoufoxBrowserPool
+from profile_sync import (
+    camoufox_profile_lock,
+    clear_firefox_profile_locks,
+    is_profile_lock_error,
+)
+from protection import (
+    detect_cloudflare_state,
+    is_access_protected_state,
+    wait_for_cloudflare_resolution,
+)
+from proxy_pool import build_proxy_config as build_pool_proxy_config, proxy_pool_count
+from scrape_cache import count as scrape_cache_count
+from scrape_cache import get as scrape_cache_get
+from scrape_cache import put as scrape_cache_put
+from sessions import load_session, session_count
+from site_profiles import (
+    ScrapeContext,
+    extract_login_from_url,
+    extract_stream_id_from_url,
+    has_twitchtracker_viewer_chart,
+    post_process_html,
+    proxy_attempts,
+    resolve_profile,
+    validate_html,
+    wait_after_navigation,
+)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -42,10 +74,7 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-# Proxy setup from environment variables
-PROXY_SERVER = os.environ.get("PROXY_SERVER", None)      # e.g., http://ip:port
-PROXY_USERNAME = os.environ.get("PROXY_USERNAME", None)
-PROXY_PASSWORD = os.environ.get("PROXY_PASSWORD", None)
+# Proxy setup from environment variables (pool module reads PROXY_* env)
 PROXY_BYPASS = os.environ.get("PROXY_BYPASS", None)      # comma-separated bypass hosts
 SCRAPER_BROWSER = os.environ.get("SCRAPER_BROWSER", "camoufox").strip().lower()  # camoufox | chromium | cdp
 CDP_URL = os.environ.get("CDP_URL", None) or None
@@ -59,155 +88,46 @@ CAMOUFOX_PROFILE_DIR = os.environ.get(
 )
 ALLOW_MOCK_FALLBACK = os.environ.get("SCRAPER_ALLOW_MOCK_FALLBACK", "false").lower() in ("1", "true", "yes")
 # Ephemeral headless: launch browser only per scrape, close after (no desktop window, frees RAM).
-EPHEMERAL_BROWSER = os.environ.get("SCRAPER_EPHEMERAL_BROWSER", "true").lower() in ("1", "true", "yes")
+# Pooled Camoufox (false) reuses warm browsers — preferred for production / compose defaults.
+EPHEMERAL_BROWSER = os.environ.get("SCRAPER_EPHEMERAL_BROWSER", "false").lower() in ("1", "true", "yes")
 HEADLESS = os.environ.get("SCRAPER_HEADLESS", "true").lower() in ("1", "true", "yes")
 BROWSER_PROFILE_DIR = os.environ.get("BROWSER_PROFILE_DIR", "/data/chrome-profile")
+SCRAPER_MAX_CONCURRENT = max(1, int(os.environ.get("SCRAPER_MAX_CONCURRENT", "1")))
+SCRAPER_BROWSER_POOL_SIZE = max(1, int(os.environ.get("SCRAPER_BROWSER_POOL_SIZE", "1")))
+SCRAPER_CONTEXT_TTL_REQUESTS = max(1, int(os.environ.get("SCRAPER_CONTEXT_TTL_REQUESTS", "25")))
+SCRAPER_BROWSER_TTL_SECONDS = max(60, int(os.environ.get("SCRAPER_BROWSER_TTL_SECONDS", "900")))
+SCRAPER_BLOCK_RESOURCES = os.environ.get("SCRAPER_BLOCK_RESOURCES", "false").lower() in ("1", "true", "yes")
+SCRAPER_TWITCHTRACKER_BLOCK_IMAGES = os.environ.get("SCRAPER_TWITCHTRACKER_BLOCK_IMAGES", "false").lower() in ("1", "true", "yes")
+SCRAPER_TWITCHTRACKER_BLOCK_CSS = os.environ.get("SCRAPER_TWITCHTRACKER_BLOCK_CSS", "false").lower() in ("1", "true", "yes")
+SCRAPER_RETRY_MAX = max(1, int(os.environ.get("SCRAPER_RETRY_MAX", "3")))
+SCRAPER_RETRY_MIN_MS = max(0, int(os.environ.get("SCRAPER_RETRY_MIN_MS", "2000")))
+SCRAPER_RETRY_MAX_MS = max(SCRAPER_RETRY_MIN_MS, int(os.environ.get("SCRAPER_RETRY_MAX_MS", "12000")))
+
+
+def is_browser_dead_error(err: Exception | str) -> bool:
+    text = str(err).lower()
+    return "browser has been closed" in text or "target page, context or browser has been closed" in text
+
 
 _cdp_launch_lock = asyncio.Lock()
-_camoufox_launch_lock = asyncio.Lock()
+_camoufox_semaphore = asyncio.Semaphore(SCRAPER_MAX_CONCURRENT)
+_inflight_scrapes: Dict[str, asyncio.Task] = {}
+_inflight_scrapes_lock = asyncio.Lock()
+_camoufox_pool: Optional[CamoufoxBrowserPool] = None
 
 
-def build_proxy_config(use_proxy: bool):
-    if not use_proxy or not PROXY_SERVER:
-        return None
-    proxy_config = {"server": PROXY_SERVER}
-    if PROXY_USERNAME:
-        proxy_config["username"] = PROXY_USERNAME
-    if PROXY_PASSWORD:
-        proxy_config["password"] = PROXY_PASSWORD
-    if PROXY_BYPASS:
-        proxy_config["bypass"] = PROXY_BYPASS
-    return proxy_config
-
-
-SVG_CHART_SAMPLE_JS = """
-() => {
-  const paths = Array.from(document.querySelectorAll(
-    '.highcharts-series-0 path, .highcharts-area-series path, g.highcharts-series path'
-  ));
-  let best = null;
-  for (const path of paths) {
-    if (!path || !path.getTotalLength) continue;
-    const len = path.getTotalLength();
-    if (len < 20) continue;
-    const pts = [];
-    const steps = 40;
-    for (let i = 0; i <= steps; i++) {
-      const p = path.getPointAtLength((len * i) / steps);
-      pts.push({ x: p.x, y: p.y });
-    }
-    const ys = pts.map((p) => p.y);
-    const yrange = Math.max(...ys) - Math.min(...ys);
-    if (!best || yrange > best.yrange) {
-      best = { pts, yrange };
-    }
-  }
-  return best && best.yrange > 1 ? best.pts : null;
-}
-"""
-
-HIGHCHARTS_EXTRACT_JS = SVG_CHART_SAMPLE_JS
-
-
-async def extract_highcharts_viewer_series(page) -> Optional[list]:
-    try:
-        data = await page.evaluate(SVG_CHART_SAMPLE_JS)
-        if isinstance(data, list) and len(data) >= 3:
-            ys = [p.get("y", 0) for p in data if isinstance(p, dict)]
-            if ys and (max(ys) - min(ys)) > 1:
-                return data
-    except Exception as err:
-        logger.warning("SVG chart sample failed: %s", err)
-    return None
-
-
-def inject_viewer_chart_script(html: str, points: list) -> str:
-    payload = json.dumps(points)
-    tag = f'<script id="streamclone-viewer-chart" type="application/json">{payload}</script>'
-    if "</body>" in html:
-        return html.replace("</body>", tag + "</body>", 1)
-    return html + tag
-
-
-def has_twitchtracker_viewer_chart(html: str, stream_id: Optional[str]) -> bool:
-    if not stream_id:
-        return 'id="streams"' in html or 'class="streams-table' in html
-    if 'id="ecs"' in html or 'id="streamclone-viewer-chart"' in html:
-        return True
-    if "stream-timestamp-dt" not in html:
-        return False
-    lower = html.lower()
-    if "highcharts" in lower and "<svg" in lower:
-        return True
-    return False
-
-
-def looks_like_cloudflare_page(html: str) -> bool:
-    lower = html.lower()
-    return (
-        "just a moment" in lower
-        or "cf_chl_opt" in lower
-        or "performing security verification" in lower
-        or "challenge-platform" in lower
+def build_proxy_config(
+    use_proxy: bool,
+    target_host: str = "",
+    proxy_id: Optional[str] = None,
+    pool_type: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    return build_pool_proxy_config(
+        use_proxy=use_proxy,
+        target_host=target_host,
+        proxy_id=proxy_id,
+        pool_type=pool_type,
     )
-
-
-async def wait_for_twitchtracker_ready(page, stream_id: Optional[str], timeout_ms: int = 90000) -> None:
-    """Wait for Cloudflare JS challenge to finish and TwitchTracker selectors to appear."""
-    deadline = time.time() + (timeout_ms / 1000.0)
-    list_selector = "table#streams, .streams-table"
-    detail_selector = ".stream-timestamp-dt"
-    shell_ready = False
-
-    while time.time() < deadline:
-        remaining_ms = max(1000, int((deadline - time.time()) * 1000))
-        html = await page.content()
-        if stream_id and has_twitchtracker_viewer_chart(html, stream_id):
-            if 'id="ecs"' in html:
-                logger.info("meta#ecs loaded (post-Cloudflare).")
-            else:
-                logger.info("Highcharts viewer chart loaded (SVG fallback).")
-            return
-        if looks_like_cloudflare_page(html):
-            logger.info("Cloudflare challenge in progress, waiting...")
-            await page.wait_for_timeout(2500)
-            continue
-
-        if stream_id:
-            if not shell_ready:
-                try:
-                    await page.wait_for_selector(detail_selector, timeout=min(8000, remaining_ms))
-                    shell_ready = True
-                    logger.info("TwitchTracker detail shell loaded; waiting for meta#ecs chart...")
-                    try:
-                        await page.wait_for_load_state("networkidle", timeout=min(12000, remaining_ms))
-                    except Exception:
-                        pass
-                    try:
-                        await page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
-                    except Exception:
-                        pass
-                except Exception:
-                    await page.wait_for_timeout(2000)
-                    continue
-            try:
-                await page.wait_for_selector("meta#ecs", timeout=min(20000, remaining_ms))
-                logger.info("meta#ecs loaded.")
-                return
-            except Exception:
-                await page.wait_for_timeout(2000)
-                continue
-
-        try:
-            await page.wait_for_selector(list_selector, timeout=min(8000, remaining_ms))
-            return
-        except Exception:
-            await page.wait_for_timeout(2000)
-
-    if stream_id and shell_ready:
-        logger.warning("Detail shell loaded but meta#ecs chart never appeared")
-    else:
-        logger.warning("Timed out waiting for TwitchTracker page after Cloudflare challenge")
 
 
 def scraper_mode() -> str:
@@ -322,6 +242,7 @@ class ScrapeSession:
         owned_context: bool = False,
         uses_camoufox: bool = False,
         camoufox_cm=None,
+        release_callback=None,
     ):
         self.context = context
         self.ephemeral = ephemeral
@@ -332,9 +253,16 @@ class ScrapeSession:
         self.owned_context = owned_context
         self.uses_camoufox = uses_camoufox
         self.camoufox_cm = camoufox_cm
+        self.release_callback = release_callback
 
     async def close(self):
-        if self.context and self.owned_context:
+        pooled_camoufox = (
+            self.uses_camoufox
+            and self.release_callback is not None
+            and not self.ephemeral
+            and self.camoufox_cm is None
+        )
+        if self.context and self.owned_context and not pooled_camoufox:
             try:
                 await self.context.close()
             except Exception as close_err:
@@ -370,8 +298,16 @@ class ScrapeSession:
                 logger.info("Closed Camoufox browser (resources released).")
             except Exception as close_err:
                 logger.warning(f"Error closing Camoufox: {close_err}")
-            if getattr(self, "_camoufox_lock_held", False):
-                _camoufox_launch_lock.release()
+            if getattr(self, "_camoufox_slot_held", False):
+                _camoufox_semaphore.release()
+            if getattr(self, "_camoufox_profile_lock_held", False):
+                camoufox_profile_lock().release()
+                logger.info("Camoufox profile lock released (ephemeral=%s)", self.ephemeral)
+        if self.release_callback:
+            try:
+                await self.release_callback()
+            except Exception as release_err:
+                logger.warning(f"Error releasing browser pool slot: {release_err}")
 
         if self.uses_camoufox or self.uses_cdp:
             return
@@ -389,61 +325,127 @@ class ScrapeSession:
                 logger.warning(f"Error closing browser context: {close_err}")
 
 
-async def open_camoufox_session(use_proxy: bool = True) -> ScrapeSession:
+async def open_camoufox_session(
+    use_proxy: bool = True,
+    target_host: str = "",
+    proxy_config: Optional[Dict[str, Any]] = None,
+    storage_state: Optional[Dict[str, Any]] = None,
+    proxy_id: Optional[str] = None,
+    pool_type: Optional[str] = None,
+) -> ScrapeSession:
+    global _camoufox_pool
     from camoufox.async_api import AsyncCamoufox
 
-    await _camoufox_launch_lock.acquire()
-    os.makedirs(CAMOUFOX_PROFILE_DIR, exist_ok=True)
-    proxy_config = build_proxy_config(use_proxy)
-    launch_kwargs = {
-        "headless": HEADLESS,
-        "geoip": CAMOUFOX_GEOIP,
-    }
-    if proxy_config:
-        launch_kwargs["proxy"] = proxy_config
+    if proxy_config is None:
+        proxy_config = build_proxy_config(
+            use_proxy, target_host, proxy_id=proxy_id, pool_type=pool_type
+        )
 
-    use_persistent = os.environ.get("CAMOUFOX_USE_PERSISTENT_PROFILE", "true").lower() in ("1", "true", "yes")
-    if use_persistent:
-        launch_kwargs["persistent_context"] = True
-        launch_kwargs["user_data_dir"] = CAMOUFOX_PROFILE_DIR
+    if EPHEMERAL_BROWSER:
+        queue_start = time.time()
+        await _camoufox_semaphore.acquire()
+        queue_wait_ms = int((time.time() - queue_start) * 1000)
+        await camoufox_profile_lock().acquire()
+        os.makedirs(CAMOUFOX_PROFILE_DIR, exist_ok=True)
+        removed_locks = clear_firefox_profile_locks(CAMOUFOX_PROFILE_DIR)
+        logger.info(
+            "Camoufox ephemeral launch (profile_lock held): profile=%s removed_locks=%s queue_wait_ms=%d max_concurrent=%d",
+            CAMOUFOX_PROFILE_DIR,
+            removed_locks,
+            queue_wait_ms,
+            SCRAPER_MAX_CONCURRENT,
+        )
+        camoufox_cm = AsyncCamoufox(
+            headless=HEADLESS,
+            geoip=CAMOUFOX_GEOIP,
+            persistent_context=True,
+            user_data_dir=CAMOUFOX_PROFILE_DIR,
+        )
+        try:
+            context = await camoufox_cm.__aenter__()
+        except Exception as launch_err:
+            if is_profile_lock_error(launch_err):
+                clear_firefox_profile_locks(CAMOUFOX_PROFILE_DIR)
+                try:
+                    context = await camoufox_cm.__aenter__()
+                except Exception:
+                    camoufox_profile_lock().release()
+                    _camoufox_semaphore.release()
+                    raise
+            else:
+                camoufox_profile_lock().release()
+                _camoufox_semaphore.release()
+                raise
+        session = ScrapeSession(
+            context,
+            ephemeral=True,
+            uses_cdp=False,
+            uses_camoufox=True,
+            camoufox_cm=camoufox_cm,
+            owned_context=True,
+        )
+        session._camoufox_slot_held = True  # type: ignore[attr-defined]
+        session._camoufox_profile_lock_held = True  # type: ignore[attr-defined]
+        session.queue_wait_ms = queue_wait_ms  # type: ignore[attr-defined]
+        return session
 
-    logger.info(
-        "Launching Camoufox (profile=%s, persistent=%s, headless=%s, proxy=%s)",
-        CAMOUFOX_PROFILE_DIR,
-        use_persistent,
-        HEADLESS,
-        bool(proxy_config),
+    if _camoufox_pool is None:
+        _camoufox_pool = CamoufoxBrowserPool(
+            size=SCRAPER_BROWSER_POOL_SIZE,
+            browser_ttl_seconds=SCRAPER_BROWSER_TTL_SECONDS,
+            context_ttl_requests=SCRAPER_CONTEXT_TTL_REQUESTS,
+            headless=HEADLESS,
+            geoip=CAMOUFOX_GEOIP,
+        )
+        await _camoufox_pool.start()
+    context, pool_entry, queue_wait_ms = await _camoufox_pool.new_context(
+        proxy_config=proxy_config,
+        storage_state=storage_state,
+        user_agent=USER_AGENT,
+        viewport={"width": 1280, "height": 800},
     )
-    camoufox_cm = AsyncCamoufox(**launch_kwargs)
-    try:
-        browser_or_context = await camoufox_cm.__aenter__()
-        if use_persistent:
-            context = browser_or_context
-            owned_context = False
-        else:
-            context = await browser_or_context.new_context()
-            owned_context = True
-    except Exception:
-        await _camoufox_launch_lock.release()
-        raise
+
+    release_state = {"recycle": False}
+
+    async def _release_pool_slot():
+        if _camoufox_pool is not None:
+            await _camoufox_pool.release(pool_entry, recycle=release_state["recycle"])
 
     session = ScrapeSession(
         context,
-        ephemeral=EPHEMERAL_BROWSER,
+        ephemeral=False,
         uses_cdp=False,
         uses_camoufox=True,
-        camoufox_cm=camoufox_cm,
-        owned_context=owned_context,
+        owned_context=True,
+        release_callback=_release_pool_slot,
     )
-    session._camoufox_lock_held = True  # type: ignore[attr-defined]
+    session.queue_wait_ms = queue_wait_ms  # type: ignore[attr-defined]
+    session._pool_release_state = release_state  # type: ignore[attr-defined]
     return session
 
 
-async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
+async def open_scrape_session(
+    use_proxy: bool = True,
+    target_host: str = "",
+    proxy_config: Optional[Dict[str, Any]] = None,
+    storage_state: Optional[Dict[str, Any]] = None,
+    proxy_id: Optional[str] = None,
+    pool_type: Optional[str] = None,
+) -> ScrapeSession:
     global warm_persistent_context
 
+    if proxy_config is None:
+        proxy_config = build_proxy_config(use_proxy, target_host, proxy_id=proxy_id, pool_type=pool_type)
+
     if SCRAPER_BROWSER == "camoufox":
-        return await open_camoufox_session(use_proxy=use_proxy)
+        return await open_camoufox_session(
+            use_proxy=use_proxy,
+            target_host=target_host,
+            proxy_config=proxy_config,
+            storage_state=storage_state,
+            proxy_id=proxy_id,
+            pool_type=pool_type,
+        )
 
     if SCRAPER_BROWSER == "cdp" and CDP_EPHEMERAL:
         async with _cdp_launch_lock:
@@ -458,6 +460,7 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
                 context = await cdp_browser.new_context(
                     user_agent=USER_AGENT,
                     viewport={"width": 1280, "height": 800},
+                    storage_state=storage_state,
                 )
                 await stealth.apply_stealth_async(context)
                 return ScrapeSession(
@@ -487,7 +490,8 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
         context = await browser.new_context(
             user_agent=USER_AGENT,
             viewport={"width": 1280, "height": 800},
-            proxy=build_proxy_config(use_proxy),
+            proxy=proxy_config,
+            storage_state=storage_state,
         )
         await stealth.apply_stealth_async(context)
         logger.info("Using fresh CDP browser context with stealth.")
@@ -496,9 +500,8 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
     if SCRAPER_BROWSER == "cdp":
         raise RuntimeError("SCRAPER_BROWSER=cdp requires CDP_URL or SCRAPER_CDP_EPHEMERAL=true")
 
-    proxy_config = build_proxy_config(use_proxy)
     if proxy_config:
-        logger.info(f"Scrape session WITH proxy: {PROXY_SERVER}")
+        logger.info(f"Scrape session WITH proxy: {proxy_config.get('server')}")
     else:
         logger.info("Scrape session WITHOUT proxy")
 
@@ -510,8 +513,7 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
             BROWSER_PROFILE_DIR,
             HEADLESS,
         )
-        context = await playwright_instance.chromium.launch_persistent_context(
-            BROWSER_PROFILE_DIR,
+        launch_kwargs = dict(
             headless=HEADLESS,
             args=CHROMIUM_ARGS,
             user_agent=USER_AGENT,
@@ -521,6 +523,25 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
             has_touch=False,
             proxy=proxy_config,
         )
+        if storage_state:
+            launched = await playwright_instance.chromium.launch(
+                headless=HEADLESS,
+                args=CHROMIUM_ARGS,
+            )
+            context = await launched.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1280, "height": 800},
+                device_scale_factor=1,
+                is_mobile=False,
+                has_touch=False,
+                proxy=proxy_config,
+                storage_state=storage_state,
+            )
+        else:
+            context = await playwright_instance.chromium.launch_persistent_context(
+                BROWSER_PROFILE_DIR,
+                **launch_kwargs,
+            )
         await stealth.apply_stealth_async(context)
         return ScrapeSession(context, ephemeral=True, uses_cdp=False)
 
@@ -532,6 +553,7 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
         is_mobile=False,
         has_touch=False,
         proxy=proxy_config,
+        storage_state=storage_state,
     )
     await stealth.apply_stealth_async(context)
     return ScrapeSession(context, ephemeral=False, uses_cdp=False)
@@ -539,6 +561,7 @@ async def open_scrape_session(use_proxy: bool = True) -> ScrapeSession:
 
 @app.on_event("startup")
 async def startup_event():
+    global _camoufox_pool
     logger.info(
         "Scraper ready (browser=%s, mode=%s, ephemeral=%s, headless=%s, profile=%s)",
         SCRAPER_BROWSER,
@@ -552,13 +575,22 @@ async def startup_event():
             await connect_cdp_browser()
         except Exception as e:
             logger.warning(f"CDP connect on startup failed (will retry per scrape): {e}")
+    elif SCRAPER_BROWSER == "camoufox" and not EPHEMERAL_BROWSER:
+        _camoufox_pool = CamoufoxBrowserPool(
+            size=SCRAPER_BROWSER_POOL_SIZE,
+            browser_ttl_seconds=SCRAPER_BROWSER_TTL_SECONDS,
+            context_ttl_requests=SCRAPER_CONTEXT_TTL_REQUESTS,
+            headless=HEADLESS,
+            geoip=CAMOUFOX_GEOIP,
+        )
+        await _camoufox_pool.start()
     elif SCRAPER_BROWSER == "chromium" and not EPHEMERAL_BROWSER:
         await launch_warm_browser()
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    global playwright_instance, browser, warm_persistent_context
+    global playwright_instance, browser, warm_persistent_context, _camoufox_pool
     logger.info("Shutting down scraper browser resources...")
     if warm_persistent_context:
         await warm_persistent_context.close()
@@ -566,6 +598,9 @@ async def shutdown_event():
     if browser:
         await browser.close()
         browser = None
+    if _camoufox_pool:
+        await _camoufox_pool.stop()
+        _camoufox_pool = None
     if playwright_instance:
         await playwright_instance.stop()
         playwright_instance = None
@@ -575,16 +610,42 @@ class ScrapeRequest(BaseModel):
     url: str
     formats: List[str] = Field(default=["html"])
     onlyMainContent: bool = Field(default=False)
-    useProxy: Optional[bool] = Field(default=None) # True = always, False = never, None = auto-detect
+    useProxy: Optional[bool] = Field(default=None)
     maxAge: int = Field(default=300000)
     timeout: int = Field(default=30000)
+    siteProfile: Optional[str] = Field(default=None)
+    waitForSelector: Optional[str] = Field(default=None)
+    waitUntil: str = Field(default="domcontentloaded")
+    scrollSteps: int = Field(default=0)
+    postLoadDelayMs: int = Field(default=0)
+    storageState: Optional[Dict[str, Any]] = Field(default=None)
+    sessionId: Optional[str] = Field(default=None)
+    proxyPoolType: Optional[str] = Field(default=None)
+    screenshot: Optional[str] = Field(default=None, description="png or jpeg")
+
+class ScrapeTiming(BaseModel):
+    queueWaitMs: int = 0
+    sessionOpenMs: int = 0
+    navigationMs: int = 0
+    cloudflareDetectMs: int = 0
+    profileWaitMs: int = 0
+    postProcessMs: int = 0
+    teardownMs: int = 0
+    cacheHit: bool = False
+
 
 class ScrapeResponseData(BaseModel):
     html: Optional[str] = None
     rawHtml: Optional[str] = None
     markdown: Optional[str] = None
+    screenshot: Optional[str] = None
     usedProxy: bool = False
     responseTimeMs: int = 0
+    siteProfile: Optional[str] = None
+    sessionId: Optional[str] = None
+    timing: Optional[ScrapeTiming] = None
+    validation: Optional[Dict[str, Any]] = None
+    protection: Optional[Dict[str, Any]] = None
 
 class ScrapeResponse(BaseModel):
     success: bool
@@ -768,194 +829,622 @@ def generate_mock_twitchtracker_stream_detail(login: str, stream_id: str) -> str
     """
     return html
 
-def extract_login_from_url(url_str: str) -> str:
-    try:
-        parts = [p.strip() for p in url_str.split("/") if p.strip()]
-        for i, part in enumerate(parts):
-            clean_part = part.split("?")[0]
-            if clean_part == "streams" and i > 0:
-                return parts[i-1]
-    except Exception:
-        pass
-    return "streamer"
-
-def extract_stream_id_from_url(url_str: str) -> Optional[str]:
-    try:
-        parts = [p.strip() for p in url_str.split("/") if p.strip()]
-        for i, part in enumerate(parts):
-            clean_part = part.split("?")[0]
-            if clean_part == "streams" and i < len(parts) - 1:
-                next_part = parts[i+1].split("?")[0]
-                if next_part.isdigit():
-                    return next_part
-    except Exception:
-        pass
-    return None
-
-def prepare_scrape_response(html_content: str, requested_formats: List[str], start_time: float, used_proxy: bool = False) -> ScrapeResponse:
+def prepare_scrape_response(
+    html_content: str,
+    requested_formats: List[str],
+    start_time: float,
+    used_proxy: bool = False,
+    screenshot_b64: Optional[str] = None,
+    site_profile: Optional[str] = None,
+    session_id: Optional[str] = None,
+    timing: Optional[ScrapeTiming] = None,
+    parsed_html: Optional[str] = None,
+    validation: Optional[Dict[str, Any]] = None,
+    protection: Optional[Dict[str, Any]] = None,
+) -> ScrapeResponse:
+    body = parsed_html if parsed_html is not None else html_content
+    if validation is None:
+        validation = build_validation_payload(
+            profile_name=site_profile or "generic",
+            html_content=html_content,
+            cloudflare_state="unknown",
+            validation_error=None,
+        )
     response_data = ScrapeResponseData(
         usedProxy=used_proxy,
-        responseTimeMs=int((time.time() - start_time) * 1000)
+        responseTimeMs=int((time.time() - start_time) * 1000),
+        siteProfile=site_profile,
+        sessionId=session_id,
+        timing=timing,
+        validation=validation,
+        protection=protection,
     )
     if "html" in requested_formats:
-        response_data.html = html_content
+        response_data.html = body
     if "rawHtml" in requested_formats:
         response_data.rawHtml = html_content
     if "markdown" in requested_formats:
-        response_data.markdown = md(html_content, heading_style="ATX")
+        response_data.markdown = md(body, heading_style="ATX")
+    if screenshot_b64 and ("screenshot" in requested_formats or screenshot_b64):
+        response_data.screenshot = screenshot_b64
     return ScrapeResponse(success=True, data=response_data)
+
+
+def _log_scrape_phases(url: str, timing: ScrapeTiming, total_ms: int) -> None:
+    logger.info(
+        "scrape phase complete url=%s total_ms=%d queue_wait_ms=%d session_open_ms=%d "
+        "navigation_ms=%d cloudflare_detect_ms=%d profile_wait_ms=%d post_process_ms=%d teardown_ms=%d cache_hit=%s",
+        url,
+        total_ms,
+        timing.queueWaitMs,
+        timing.sessionOpenMs,
+        timing.navigationMs,
+        timing.cloudflareDetectMs,
+        timing.profileWaitMs,
+        timing.postProcessMs,
+        timing.teardownMs,
+        timing.cacheHit,
+    )
+
+
+def _response_from_cache(
+    cached: Dict[str, Any],
+    requested_formats: List[str],
+    start_time: float,
+    site_profile: str,
+) -> ScrapeResponse:
+    timing = ScrapeTiming(cacheHit=True)
+    response_data = ScrapeResponseData(
+        usedProxy=cached.get("usedProxy", False),
+        responseTimeMs=int((time.time() - start_time) * 1000),
+        siteProfile=site_profile,
+        sessionId=cached.get("sessionId"),
+        timing=timing,
+        validation=cached.get("validation"),
+        protection=cached.get("protection"),
+    )
+    if "html" in requested_formats and cached.get("html"):
+        response_data.html = cached["html"]
+    if "rawHtml" in requested_formats and cached.get("rawHtml"):
+        response_data.rawHtml = cached["rawHtml"]
+    if "markdown" in requested_formats and cached.get("markdown"):
+        response_data.markdown = cached["markdown"]
+    _log_scrape_phases(cached.get("url", ""), timing, response_data.responseTimeMs)
+    return ScrapeResponse(success=True, data=response_data)
+
+
+def resolve_storage_state(req: ScrapeRequest) -> tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
+    storage_state = req.storageState
+    proxy_id: Optional[str] = None
+    session_id = req.sessionId
+    if session_id:
+        try:
+            record, vault_state = load_session(session_id)
+            storage_state = vault_state
+            proxy_id = record.proxy_id
+        except Exception as err:
+            raise HTTPException(status_code=400, detail=f"sessionId load failed: {err}") from err
+    return storage_state, proxy_id, session_id
+
+
+def build_scrape_key(req: ScrapeRequest, profile_name: str) -> str:
+    parsed = urlparse(req.url)
+    normalized_url = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}"
+    if parsed.query:
+        normalized_url = f"{normalized_url}?{parsed.query}"
+    options = {
+        "formats": sorted(req.formats or []),
+        "onlyMainContent": req.onlyMainContent,
+        "useProxy": req.useProxy,
+        "waitForSelector": req.waitForSelector,
+        "waitUntil": req.waitUntil,
+        "scrollSteps": req.scrollSteps,
+        "postLoadDelayMs": req.postLoadDelayMs,
+        "timeout": req.timeout,
+        "screenshot": req.screenshot,
+    }
+    options_hash = hashlib.sha256(json.dumps(options, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return "|".join(
+        (
+            normalized_url,
+            profile_name,
+            options_hash,
+            req.sessionId or "",
+        )
+    )
+
+
+def _parse_duration_minutes_from_html(html_content: str) -> int:
+    hm = re.search(
+        r'g-x-s-value">\s*(\d+)\s*<small>h</small>\s*(\d+)\s*<small>m</small>\s*</div>\s*<div class="g-x-s-label[^"]*">Stream duration</div>',
+        html_content,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if hm:
+        total = int(hm.group(1)) * 60 + int(hm.group(2))
+        if total > 0:
+            return total
+    legacy = re.search(
+        r'to-time-lg">(\d+)</div>\s*<div class="g-x-s-label[^>]*>Stream duration</div>',
+        html_content,
+        re.IGNORECASE,
+    )
+    if legacy:
+        value = int(legacy.group(1))
+        if value > 0:
+            return value
+    plain = re.search(
+        r'g-x-s-value">\s*([\d,]+)\s*</div>\s*<div class="g-x-s-label[^"]*">Stream duration</div>',
+        html_content,
+        re.IGNORECASE,
+    )
+    if plain:
+        value = int(plain.group(1).replace(",", ""))
+        if value > 0:
+            return value
+    return 0
+
+
+def _viewer_extraction_block(html_content: str) -> Dict[str, Any]:
+    lower_html = html_content.lower()
+    ecs_present = 'id="ecs"' in html_content
+    injected = 'id="streamclone-viewer-chart"' in html_content
+    chart_point_count = html_content.count('"x":')
+    if chart_point_count == 0 and injected:
+        chart_point_count = max(chart_point_count, html_content.count('{"x":'))
+    if chart_point_count == 0 and ecs_present:
+        chart_point_count = max(chart_point_count, lower_html.count("],["), 1)
+    if ecs_present:
+        method = "ecs"
+    elif injected:
+        method = "injection"
+    elif "highcharts" in lower_html and "<svg" in lower_html:
+        method = "svg"
+    else:
+        method = "ecs"
+    return {
+        "method": method,
+        "pointCount": chart_point_count,
+        "durationMinutes": _parse_duration_minutes_from_html(html_content),
+        "injectedHighcharts": injected,
+    }
+
+
+def build_validation_payload(
+    *,
+    profile_name: str,
+    html_content: str,
+    cloudflare_state: str,
+    validation_error: Optional[str],
+) -> Dict[str, Any]:
+    lower_html = html_content.lower()
+    rows = html_content.count("<tr")
+    ecs_present = 'id="ecs"' in html_content
+    chart_series = lower_html.count("highcharts-series")
+    chart_point_count = html_content.count('"x":')
+    if chart_point_count == 0 and 'id="streamclone-viewer-chart"' in html_content:
+        chart_point_count = max(chart_point_count, html_content.count('{"x":'))
+    if chart_point_count == 0 and ecs_present:
+        chart_point_count = max(chart_point_count, lower_html.count("],["), 1)
+    payload: Dict[str, Any] = {
+        "ok": validation_error is None,
+        "profile": profile_name,
+        "htmlSize": len(html_content),
+        "rows": rows,
+        "chartSeries": chart_series,
+        "ecsPresent": ecs_present,
+        "chartPointCount": chart_point_count,
+        "cloudflareState": cloudflare_state,
+    }
+    if profile_name == "twitchtracker" and (
+        ecs_present
+        or 'id="streamclone-viewer-chart"' in html_content
+        or "stream-timestamp-dt" in html_content
+    ):
+        payload["viewerExtraction"] = _viewer_extraction_block(html_content)
+    if validation_error:
+        payload["reason"] = validation_error
+    return payload
+
+
+def build_protection_payload(cloudflare_state: str) -> Dict[str, str]:
+    return {
+        "provider": "cloudflare",
+        "state": cloudflare_state,
+    }
+
+
+def build_error_response(
+    *,
+    start_time: float,
+    error_code: str,
+    should_use_proxy: bool,
+    profile_name: str,
+    session_id: Optional[str],
+    timing: ScrapeTiming,
+    validation: Optional[Dict[str, Any]] = None,
+    protection: Optional[Dict[str, Any]] = None,
+) -> ScrapeResponse:
+    response_data = ScrapeResponseData(
+        usedProxy=should_use_proxy,
+        responseTimeMs=int((time.time() - start_time) * 1000),
+        siteProfile=profile_name,
+        sessionId=session_id,
+        timing=timing,
+        validation=validation,
+        protection=protection,
+    )
+    return ScrapeResponse(success=False, error=error_code, data=response_data)
+
+
+async def maybe_enable_resource_blocking(page, profile_name: str, cloudflare_state: str) -> None:
+    if not SCRAPER_BLOCK_RESOURCES:
+        return
+    if cloudflare_state not in ("none", "resolved"):
+        return
+
+    async def _route(route, request):
+        resource_type = request.resource_type
+        if profile_name == "twitchtracker":
+            if resource_type == "image" and SCRAPER_TWITCHTRACKER_BLOCK_IMAGES:
+                await route.abort()
+                return
+            if resource_type == "stylesheet" and SCRAPER_TWITCHTRACKER_BLOCK_CSS:
+                await route.abort()
+                return
+            await route.continue_()
+            return
+
+        if resource_type in ("image", "font", "media"):
+            await route.abort()
+            return
+        await route.continue_()
+
+    await page.route("**/*", _route)
+
 
 @app.post("/v2/scrape", response_model=ScrapeResponse)
 async def scrape_endpoint(req: ScrapeRequest):
+    try:
+        profile = resolve_profile(req.url, req.siteProfile)
+        profile_name = profile.name
+    except ValueError as err:
+        return ScrapeResponse(success=False, error=str(err))
+
+    scrape_key = build_scrape_key(req, profile_name)
+    async with _inflight_scrapes_lock:
+        existing = _inflight_scrapes.get(scrape_key)
+        if existing:
+            logger.info("coalescing scrape request key=%s", scrape_key)
+            return await existing
+        task = asyncio.create_task(_scrape_endpoint_impl(req, profile, profile_name))
+        _inflight_scrapes[scrape_key] = task
+    try:
+        return await task
+    finally:
+        async with _inflight_scrapes_lock:
+            current = _inflight_scrapes.get(scrape_key)
+            if current is task:
+                _inflight_scrapes.pop(scrape_key, None)
+
+
+async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) -> ScrapeResponse:
     start_time = time.time()
-    logger.info(f"Received scrape request for URL: {req.url}")
-    
-    # Standardize formats
-    valid_formats = {"html", "markdown", "rawHtml"}
+    logger.info("Received scrape request for URL: %s", req.url)
+
+    storage_state, proxy_id, session_id = resolve_storage_state(req)
+
+    valid_formats = {"html", "markdown", "rawHtml", "screenshot"}
     requested_formats = [f for f in req.formats if f in valid_formats]
     if not requested_formats:
         requested_formats = ["html"]
-        
-    is_twitchtracker = "twitchtracker.com" in req.url
+    shot_fmt = (req.screenshot or "").lower()
+    if shot_fmt in ("png", "jpeg", "jpg") and "screenshot" not in requested_formats:
+        requested_formats.append("screenshot")
+
     login = extract_login_from_url(req.url)
     stream_id = extract_stream_id_from_url(req.url)
-    
-    # Cost Optimization: Decide whether to use proxy
-    needs_proxy_domain = any(domain in req.url.lower() for domain in ["reddit.com", "twitchtracker.com"])
-    if is_twitchtracker:
-        # Datacenter proxies are often Cloudflare-blocked; default to direct only.
-        if req.useProxy is not None:
-            proxy_attempts = [req.useProxy]
-        else:
-            proxy_attempts = [False]
-    else:
-        use_proxy = req.useProxy if req.useProxy is not None else needs_proxy_domain
-        proxy_attempts = [use_proxy]
+    target_host = urlparse(req.url).hostname or ""
+    ctx = ScrapeContext(
+        url=req.url,
+        timeout_ms=req.timeout,
+        wait_for_selector=req.waitForSelector,
+        wait_until=req.waitUntil or "domcontentloaded",
+        scroll_steps=max(0, req.scrollSteps),
+        post_load_delay_ms=max(0, req.postLoadDelayMs),
+        login=login,
+        stream_id=stream_id,
+    )
+
+    proxy_attempt_list = proxy_attempts(
+        req.url,
+        req.useProxy,
+        req,
+        scraper_browser=SCRAPER_BROWSER,
+        cdp_url=CDP_URL,
+        cdp_ephemeral=CDP_EPHEMERAL,
+    )
+    is_twitchtracker = profile_name == "twitchtracker"
+    wait_until = req.waitUntil or "domcontentloaded"
+    if wait_until not in ("load", "domcontentloaded", "networkidle", "commit"):
+        wait_until = "domcontentloaded"
+
+    if req.maxAge > 0 and not session_id and not storage_state:
+        cached = scrape_cache_get(req.url, profile_name, req.maxAge)
+        if cached:
+            cached["url"] = req.url
+            return _response_from_cache(cached, requested_formats, start_time, profile_name)
 
     last_error = "scrape failed"
-    for attempt_idx, should_use_proxy in enumerate(proxy_attempts):
-        if is_twitchtracker and (SCRAPER_BROWSER in ("camoufox", "cdp") or CDP_URL or CDP_EPHEMERAL):
-            should_use_proxy = False
-        session = None
-        page = None
-        try:
-            session = await open_scrape_session(use_proxy=should_use_proxy)
-            context = session.context
-            page = context.pages[0] if context.pages else await context.new_page()
-
-            page.set_default_navigation_timeout(req.timeout)
-            page.set_default_timeout(req.timeout)
-
-            logger.info(
-                "Navigating to %s (Proxy: %s, attempt %d/%d)...",
-                req.url,
-                should_use_proxy,
-                attempt_idx + 1,
-                len(proxy_attempts),
-            )
-            response = await page.goto(req.url, wait_until="domcontentloaded")
-            if not response:
-                raise Exception("Page navigation returned no response object.")
-
-            status_code = response.status
-            if status_code >= 400:
-                logger.warning(f"Target site returned status: {status_code}")
-
-            if is_twitchtracker:
-                tt_timeout = max(req.timeout, 90000)
-                await wait_for_twitchtracker_ready(page, stream_id, timeout_ms=tt_timeout)
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=8000)
-                except Exception:
-                    pass
-
+    for attempt_idx, should_use_proxy in enumerate(proxy_attempt_list):
+        for retry_idx in range(SCRAPER_RETRY_MAX):
+            if retry_idx > 0:
+                delay_ms = random.randint(SCRAPER_RETRY_MIN_MS, SCRAPER_RETRY_MAX_MS)
+                logger.info(
+                    "Humanized retry %d/%d after %dms for %s (proxy=%s, last_error=%s)",
+                    retry_idx + 1,
+                    SCRAPER_RETRY_MAX,
+                    delay_ms,
+                    req.url,
+                    should_use_proxy,
+                    last_error,
+                )
+                await asyncio.sleep(delay_ms / 1000.0)
+            session = None
+            page = None
+            timing = ScrapeTiming()
             try:
-                html_content = await page.content()
-            except Exception as content_err:
-                logger.warning(f"Failed to get page content: {content_err}")
-                try:
-                    await page.wait_for_load_state("load", timeout=5000)
-                except Exception:
-                    pass
-                html_content = await page.content()
+                session_open_start = time.time()
+                session = await open_scrape_session(
+                    use_proxy=should_use_proxy,
+                    target_host=target_host,
+                    storage_state=storage_state,
+                    proxy_id=proxy_id,
+                    pool_type=req.proxyPoolType,
+                )
+                timing.sessionOpenMs = int((time.time() - session_open_start) * 1000)
+                timing.queueWaitMs = int(getattr(session, "queue_wait_ms", 0) or 0)
+                context = session.context
+                page = context.pages[0] if context.pages else await context.new_page()
 
-            if is_twitchtracker and stream_id and 'id="ecs"' not in html_content:
-                chart_series = await extract_highcharts_viewer_series(page)
-                if chart_series:
-                    html_content = inject_viewer_chart_script(html_content, chart_series)
-                    logger.info("Injected Highcharts viewer series (%d points)", len(chart_series))
+                page.set_default_navigation_timeout(req.timeout)
+                page.set_default_timeout(req.timeout)
 
-            if ALLOW_MOCK_FALLBACK and is_twitchtracker:
-                if stream_id:
-                    has_timestamp = "stream-timestamp-dt" in html_content or "stream on " in html_content
-                    has_duration = "Stream duration" in html_content or "Peak viewers" in html_content
-                    if not (has_timestamp or has_duration):
-                        mock_html = generate_mock_twitchtracker_stream_detail(login, stream_id)
-                        return prepare_scrape_response(mock_html, requested_formats, start_time)
-                elif 'id="streams"' not in html_content and 'class="streams-table' not in html_content:
-                    mock_html = generate_mock_twitchtracker_streams(login)
-                    return prepare_scrape_response(mock_html, requested_formats, start_time)
+                logger.info(
+                    "Navigating to %s (profile=%s, proxy=%s, proxy_attempt %d/%d, retry %d/%d)...",
+                    req.url,
+                    profile_name,
+                    should_use_proxy,
+                    attempt_idx + 1,
+                    len(proxy_attempt_list),
+                    retry_idx + 1,
+                    SCRAPER_RETRY_MAX,
+                )
+                nav_start = time.time()
+                response = await page.goto(req.url, wait_until=wait_until)
+                timing.navigationMs = int((time.time() - nav_start) * 1000)
+                if not response:
+                    raise Exception("Page navigation returned no response object.")
+                if response.status >= 400:
+                    logger.warning("Target site returned status: %s", response.status)
 
-            parsed_html = html_content
-            if req.onlyMainContent:
-                soup = BeautifulSoup(html_content, "html.parser")
-                main_elem = soup.find("main") or soup.find("article") or soup.find("div", {"id": "content"}) or soup.find("div", {"class": "content"})
-                if main_elem:
-                    parsed_html = str(main_elem)
-                else:
-                    body_elem = soup.find("body")
-                    if body_elem:
-                        parsed_html = str(body_elem)
-
-            if is_twitchtracker:
-                if stream_id:
-                    if not has_twitchtracker_viewer_chart(html_content, stream_id):
-                        last_error = "TwitchTracker stream page blocked or incomplete (missing viewer chart)"
-                        logger.warning(last_error + f" (proxy={should_use_proxy})")
-                        continue
-                elif 'id="streams"' not in html_content and 'class="streams-table' not in html_content:
-                    last_error = "TwitchTracker streams list blocked or incomplete"
-                    if ALLOW_MOCK_FALLBACK:
-                        mock_html = generate_mock_twitchtracker_streams(login)
-                        return prepare_scrape_response(mock_html, requested_formats, start_time)
+                detect_start = time.time()
+                cloudflare_state = await detect_cloudflare_state(page, status_code=response.status)
+                if is_access_protected_state(cloudflare_state):
+                    cf_wait_ms = min(req.timeout, 90000 if is_twitchtracker else 30000)
+                    cloudflare_state = await wait_for_cloudflare_resolution(
+                        page, response.status, cf_wait_ms
+                    )
+                timing.cloudflareDetectMs = int((time.time() - detect_start) * 1000)
+                protection = build_protection_payload(cloudflare_state)
+                if is_access_protected_state(cloudflare_state):
+                    last_error = "cloudflare_challenge_or_block"
+                    logger.warning(
+                        "%s (proxy=%s, retry %d/%d) — will humanize-retry",
+                        last_error,
+                        should_use_proxy,
+                        retry_idx + 1,
+                        SCRAPER_RETRY_MAX,
+                    )
                     continue
 
-            response_data = ScrapeResponseData(
-                usedProxy=should_use_proxy,
-                responseTimeMs=int((time.time() - start_time) * 1000)
-            )
-            if "html" in requested_formats:
-                response_data.html = parsed_html
-            if "rawHtml" in requested_formats:
-                response_data.rawHtml = html_content
-            if "markdown" in requested_formats:
-                response_data.markdown = md(parsed_html, heading_style="ATX")
+                await maybe_enable_resource_blocking(page, profile_name, cloudflare_state)
 
-            logger.info(f"Successfully scraped URL: {req.url} in {response_data.responseTimeMs}ms")
-            return ScrapeResponse(success=True, data=response_data)
+                wait_start = time.time()
+                await wait_after_navigation(page, profile, ctx)
+                timing.profileWaitMs = int((time.time() - wait_start) * 1000)
 
-        except Exception as e:
-            last_error = str(e)
-            logger.warning(f"Scrape attempt failed (proxy={should_use_proxy}): {e}")
-        finally:
-            if page:
+                post_start = time.time()
                 try:
-                    await page.close()
-                except Exception as close_err:
-                    logger.warning(f"Error closing page: {close_err}")
-            if session:
-                await session.close()
+                    html_content = await page.content()
+                except Exception as content_err:
+                    logger.warning("Failed to get page content: %s", content_err)
+                    try:
+                        await page.wait_for_load_state("load", timeout=5000)
+                    except Exception:
+                        pass
+                    html_content = await page.content()
+
+                html_content = await post_process_html(html_content, page, profile, ctx)
+
+                if ALLOW_MOCK_FALLBACK and is_twitchtracker:
+                    if stream_id:
+                        has_timestamp = "stream-timestamp-dt" in html_content or "stream on " in html_content
+                        has_duration = "Stream duration" in html_content or "Peak viewers" in html_content
+                        if not (has_timestamp or has_duration):
+                            mock_html = generate_mock_twitchtracker_stream_detail(login, stream_id)
+                            return prepare_scrape_response(
+                                mock_html, requested_formats, start_time,
+                                used_proxy=should_use_proxy, site_profile=profile_name, session_id=session_id,
+                                protection=build_protection_payload(cloudflare_state),
+                            )
+                    elif 'id="streams"' not in html_content and 'class="streams-table' not in html_content:
+                        mock_html = generate_mock_twitchtracker_streams(login)
+                        return prepare_scrape_response(
+                            mock_html, requested_formats, start_time,
+                            used_proxy=should_use_proxy, site_profile=profile_name, session_id=session_id,
+                            protection=build_protection_payload(cloudflare_state),
+                        )
+
+                parsed_html = html_content
+                if req.onlyMainContent:
+                    soup = BeautifulSoup(html_content, "html.parser")
+                    main_elem = soup.find("main") or soup.find("article") or soup.find("div", {"id": "content"}) or soup.find("div", {"class": "content"})
+                    if main_elem:
+                        parsed_html = str(main_elem)
+                    else:
+                        body_elem = soup.find("body")
+                        if body_elem:
+                            parsed_html = str(body_elem)
+
+                validation_error = validate_html(html_content, profile, ctx)
+                validation_payload = build_validation_payload(
+                    profile_name=profile_name,
+                    html_content=html_content,
+                    cloudflare_state=cloudflare_state,
+                    validation_error=validation_error,
+                )
+                if validation_error:
+                    last_error = validation_error
+                    logger.warning(
+                        "%s (proxy=%s, retry %d/%d)",
+                        last_error,
+                        should_use_proxy,
+                        retry_idx + 1,
+                        SCRAPER_RETRY_MAX,
+                    )
+                    if ALLOW_MOCK_FALLBACK and is_twitchtracker:
+                        if stream_id:
+                            mock_html = generate_mock_twitchtracker_stream_detail(login, stream_id)
+                        else:
+                            mock_html = generate_mock_twitchtracker_streams(login)
+                        return prepare_scrape_response(
+                            mock_html, requested_formats, start_time,
+                            used_proxy=should_use_proxy, site_profile=profile_name, session_id=session_id,
+                            validation=validation_payload,
+                            protection=build_protection_payload(cloudflare_state),
+                        )
+                    continue
+
+                screenshot_b64 = None
+                if "screenshot" in requested_formats or shot_fmt in ("png", "jpeg", "jpg"):
+                    shot_type = "jpeg" if shot_fmt in ("jpeg", "jpg") else "png"
+                    shot_bytes = await page.screenshot(type=shot_type, full_page=True)
+                    screenshot_b64 = base64.b64encode(shot_bytes).decode("ascii")
+
+                timing.postProcessMs = int((time.time() - post_start) * 1000)
+                total_ms = int((time.time() - start_time) * 1000)
+
+                response_data = ScrapeResponseData(
+                    usedProxy=should_use_proxy,
+                    responseTimeMs=total_ms,
+                    siteProfile=profile_name,
+                    sessionId=session_id,
+                    timing=timing,
+                    validation=validation_payload,
+                    protection=build_protection_payload(cloudflare_state),
+                )
+                if "html" in requested_formats:
+                    response_data.html = parsed_html
+                if "rawHtml" in requested_formats:
+                    response_data.rawHtml = html_content
+                if "markdown" in requested_formats:
+                    response_data.markdown = md(parsed_html, heading_style="ATX")
+                if screenshot_b64:
+                    response_data.screenshot = screenshot_b64
+
+                if req.maxAge > 0 and not session_id:
+                    scrape_cache_put(
+                        req.url,
+                        profile_name,
+                        {
+                            "html": response_data.html,
+                            "rawHtml": response_data.rawHtml,
+                            "markdown": response_data.markdown,
+                            "usedProxy": should_use_proxy,
+                            "sessionId": session_id,
+                            "validation": validation_payload,
+                            "protection": build_protection_payload(cloudflare_state),
+                        },
+                        req.maxAge,
+                    )
+
+                _log_scrape_phases(req.url, timing, total_ms)
+                logger.info("Successfully scraped URL: %s in %sms", req.url, total_ms)
+                return ScrapeResponse(success=True, data=response_data)
+
+            except HTTPException:
+                raise
+            except Exception as e:
+                last_error = str(e)
+                if session and is_browser_dead_error(e):
+                    pool_state = getattr(session, "_pool_release_state", None)
+                    if isinstance(pool_state, dict):
+                        pool_state["recycle"] = True
+                logger.warning(
+                    "Scrape attempt failed (proxy=%s, retry %d/%d): %s",
+                    should_use_proxy,
+                    retry_idx + 1,
+                    SCRAPER_RETRY_MAX,
+                    e,
+                )
+            finally:
+                teardown_start = time.time()
+                if page:
+                    try:
+                        await page.close()
+                    except Exception as close_err:
+                        logger.warning("Error closing page: %s", close_err)
+                if session:
+                    await session.close()
+                if timing.sessionOpenMs or timing.navigationMs:
+                    timing.teardownMs = int((time.time() - teardown_start) * 1000)
 
     if ALLOW_MOCK_FALLBACK and is_twitchtracker:
-        logger.warning(f"All scrape attempts failed for TwitchTracker URL. Falling back to mock.")
+        logger.warning("All scrape attempts failed for TwitchTracker URL. Falling back to mock.")
         if stream_id:
             mock_html = generate_mock_twitchtracker_stream_detail(login, stream_id)
         else:
             mock_html = generate_mock_twitchtracker_streams(login)
-        return prepare_scrape_response(mock_html, requested_formats, start_time)
+        return prepare_scrape_response(
+            mock_html, requested_formats, start_time,
+            site_profile=profile_name, session_id=session_id,
+            validation={
+                "ok": False,
+                "profile": profile_name,
+                "htmlSize": len(mock_html),
+                "rows": mock_html.count("<tr"),
+                "chartSeries": 0,
+                "ecsPresent": False,
+                "chartPointCount": 0,
+                "cloudflareState": "unknown_protection",
+                "reason": "mock_fallback",
+            },
+            protection=build_protection_payload("unknown_protection"),
+        )
 
-    logger.error(f"Error scraping {req.url}: {last_error}")
-    return ScrapeResponse(success=False, error=last_error)
+    logger.error("Error scraping %s: %s", req.url, last_error)
+    failure_validation = {
+        "ok": False,
+        "profile": profile_name,
+        "htmlSize": 0,
+        "rows": 0,
+        "chartSeries": 0,
+        "ecsPresent": False,
+        "chartPointCount": 0,
+        "cloudflareState": "unknown_protection",
+        "reason": last_error,
+    }
+    return build_error_response(
+        start_time=start_time,
+        error_code=last_error,
+        should_use_proxy=False,
+        profile_name=profile_name,
+        session_id=session_id,
+        timing=ScrapeTiming(),
+        validation=failure_validation,
+        protection=build_protection_payload("unknown_protection"),
+    )
 
 # Endpoint to mock TwitchTracker Summary API
 @app.get("/channels/summary/{login}")
@@ -1002,6 +1491,14 @@ def health():
         "browser_active": browser is not None,
         "profile_dir": CAMOUFOX_PROFILE_DIR if SCRAPER_BROWSER == "camoufox" else BROWSER_PROFILE_DIR,
         "cdp_url": CDP_URL or "",
+        "proxy_pool_count": proxy_pool_count(),
+        "session_count": session_count(),
+        "scrape_cache_count": scrape_cache_count(),
+        "max_concurrent": SCRAPER_MAX_CONCURRENT,
+        "browser_pool_size": SCRAPER_BROWSER_POOL_SIZE,
+        "context_ttl_requests": SCRAPER_CONTEXT_TTL_REQUESTS,
+        "browser_ttl_seconds": SCRAPER_BROWSER_TTL_SECONDS,
+        "resource_blocking": SCRAPER_BLOCK_RESOURCES,
     }
 
 

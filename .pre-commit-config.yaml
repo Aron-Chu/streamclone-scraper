@@ -1,0 +1,23 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: detect-private-key
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+
+  - repo: local
+    hooks:
+      - id: forbid-env-commit
+        name: forbid .env commit
+        entry: bash -c 'for f in "$@"; do case "$f" in .env|.env.test) echo "Refusing to commit $f"; exit 1;; esac; done'
+        language: system
+        files: ^\.env(\.test)?$
+        pass_filenames: true
