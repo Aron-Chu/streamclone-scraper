@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
+from browser_lifecycle import should_retire_after_failures
 from profile_sync import clear_firefox_profile_locks, pool_profile_dir
+
+logger = logging.getLogger("scraper.browser_pool")
 
 
 @dataclass
@@ -17,6 +21,25 @@ class CamoufoxPoolEntry:
     browser: Any
     created_at: float
     contexts_served: int = 0
+    consecutive_failures: int = 0
+    last_failure_reason: Optional[str] = None
+    retire_count: int = 0
+    last_retire_reason: Optional[str] = None
+
+    def record_failure(self, reason: str, *, max_failures: int) -> bool:
+        self.consecutive_failures += 1
+        self.last_failure_reason = reason[:160]
+        return should_retire_after_failures(self.consecutive_failures, max_failures=max_failures)
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+        self.last_failure_reason = None
+
+    def note_retire(self, reason: str) -> None:
+        self.retire_count += 1
+        self.last_retire_reason = reason[:160]
+        self.consecutive_failures = 0
+        self.last_failure_reason = None
 
 
 class CamoufoxBrowserPool:
@@ -36,12 +59,37 @@ class CamoufoxBrowserPool:
         self.geoip = geoip
         self._queue: asyncio.Queue[CamoufoxPoolEntry] = asyncio.Queue()
         self._started = False
+        self._entries: Dict[int, CamoufoxPoolEntry] = {}
+        self._retire_after_failures = max(
+            1,
+            int(__import__("os").environ.get("SCRAPER_BROWSER_RETIRE_AFTER_FAILURES", "3")),
+        )
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "size": self.size,
+            "started": self._started,
+            "retire_after_failures": self._retire_after_failures,
+            "entries": [
+                {
+                    "index": entry.index,
+                    "contexts_served": entry.contexts_served,
+                    "consecutive_failures": entry.consecutive_failures,
+                    "last_failure_reason": entry.last_failure_reason,
+                    "retire_count": entry.retire_count,
+                    "last_retire_reason": entry.last_retire_reason,
+                    "age_seconds": int(time.time() - entry.created_at),
+                }
+                for entry in sorted(self._entries.values(), key=lambda item: item.index)
+            ],
+        }
 
     async def start(self) -> None:
         if self._started:
             return
         for idx in range(self.size):
             entry = await self._launch_entry(idx)
+            self._entries[idx] = entry
             await self._queue.put(entry)
         self._started = True
 
@@ -49,6 +97,7 @@ class CamoufoxBrowserPool:
         while not self._queue.empty():
             entry = await self._queue.get()
             await self._close_entry(entry)
+        self._entries.clear()
         self._started = False
 
     async def acquire(self) -> Tuple[CamoufoxPoolEntry, int]:
@@ -57,8 +106,17 @@ class CamoufoxBrowserPool:
         wait_ms = int((time.time() - started) * 1000)
         return entry, wait_ms
 
-    async def release(self, entry: CamoufoxPoolEntry, *, recycle: bool = False) -> None:
+    async def release(self, entry: CamoufoxPoolEntry, *, recycle: bool = False, reason: str = "") -> None:
+        if recycle:
+            entry.note_retire(reason or entry.last_failure_reason or "recycle")
         if recycle or not await self._entry_alive(entry):
+            logger.info(
+                "Recycling Camoufox pool entry index=%s reason=%s failures=%s contexts_served=%s",
+                entry.index,
+                reason or entry.last_retire_reason or "not_alive",
+                entry.consecutive_failures,
+                entry.contexts_served,
+            )
             entry = await self._recycle_entry(entry)
         await self._queue.put(entry)
 
@@ -124,7 +182,12 @@ class CamoufoxBrowserPool:
 
     async def _recycle_entry(self, entry: CamoufoxPoolEntry) -> CamoufoxPoolEntry:
         await self._close_entry(entry)
-        return await self._launch_entry(entry.index)
+        new_entry = await self._launch_entry(entry.index)
+        if entry.last_retire_reason:
+            new_entry.retire_count = entry.retire_count
+            new_entry.last_retire_reason = entry.last_retire_reason
+        self._entries[entry.index] = new_entry
+        return new_entry
 
     def _entry_expired(self, entry: CamoufoxPoolEntry) -> bool:
         age_seconds = time.time() - entry.created_at

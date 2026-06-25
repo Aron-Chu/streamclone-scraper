@@ -23,11 +23,17 @@ from bs4 import BeautifulSoup
 from markdownify import markdownify as md
 
 from browser_pool import CamoufoxBrowserPool
+from browser_lifecycle import (
+    close_orphan_pages,
+    close_page_safely,
+    is_browser_retire_error,
+)
 from profile_sync import (
     camoufox_profile_lock,
     clear_firefox_profile_locks,
     is_profile_lock_error,
 )
+from challenge_handler import PYDOLL_CDP_URL, fetch_with_pydoll
 from protection import (
     detect_cloudflare_state,
     is_access_protected_state,
@@ -76,7 +82,8 @@ USER_AGENT = (
 
 # Proxy setup from environment variables (pool module reads PROXY_* env)
 PROXY_BYPASS = os.environ.get("PROXY_BYPASS", None)      # comma-separated bypass hosts
-SCRAPER_BROWSER = os.environ.get("SCRAPER_BROWSER", "camoufox").strip().lower()  # camoufox | chromium | cdp
+SCRAPER_BROWSER = os.environ.get("SCRAPER_BROWSER", "camoufox").strip().lower()  # camoufox | chromium | cdp | pydoll
+CHALLENGE_FALLBACK_ENABLED = os.environ.get("CHALLENGE_FALLBACK_ENABLED", "false").lower() in ("1", "true", "yes")
 CDP_URL = os.environ.get("CDP_URL", None) or None
 CDP_EPHEMERAL = os.environ.get("SCRAPER_CDP_EPHEMERAL", "false").lower() in ("1", "true", "yes")
 CDP_DEBUG_PORT = int(os.environ.get("CDP_DEBUG_PORT", "9222"))
@@ -99,14 +106,27 @@ SCRAPER_BROWSER_TTL_SECONDS = max(60, int(os.environ.get("SCRAPER_BROWSER_TTL_SE
 SCRAPER_BLOCK_RESOURCES = os.environ.get("SCRAPER_BLOCK_RESOURCES", "false").lower() in ("1", "true", "yes")
 SCRAPER_TWITCHTRACKER_BLOCK_IMAGES = os.environ.get("SCRAPER_TWITCHTRACKER_BLOCK_IMAGES", "false").lower() in ("1", "true", "yes")
 SCRAPER_TWITCHTRACKER_BLOCK_CSS = os.environ.get("SCRAPER_TWITCHTRACKER_BLOCK_CSS", "false").lower() in ("1", "true", "yes")
+SCRAPER_BROWSER_RETIRE_AFTER_FAILURES = max(
+    1, int(os.environ.get("SCRAPER_BROWSER_RETIRE_AFTER_FAILURES", "3"))
+)
 SCRAPER_RETRY_MAX = max(1, int(os.environ.get("SCRAPER_RETRY_MAX", "3")))
 SCRAPER_RETRY_MIN_MS = max(0, int(os.environ.get("SCRAPER_RETRY_MIN_MS", "2000")))
 SCRAPER_RETRY_MAX_MS = max(SCRAPER_RETRY_MIN_MS, int(os.environ.get("SCRAPER_RETRY_MAX_MS", "12000")))
 
 
 def is_browser_dead_error(err: Exception | str) -> bool:
+    return is_browser_retire_error(err)
+
+
+def _pool_recycle_reason(err: Exception | str) -> str:
     text = str(err).lower()
-    return "browser has been closed" in text or "target page, context or browser has been closed" in text
+    if "window is null" in text:
+        return "window_null"
+    if "browser has been closed" in text or "target page, context or browser has been closed" in text:
+        return "browser_closed"
+    if "launch timeout" in text or "failed to launch" in text:
+        return "launch_timeout"
+    return "browser_retire"
 
 
 _cdp_launch_lock = asyncio.Lock()
@@ -133,6 +153,8 @@ def build_proxy_config(
 def scraper_mode() -> str:
     if SCRAPER_BROWSER == "camoufox":
         return "camoufox"
+    if SCRAPER_BROWSER == "pydoll":
+        return "pydoll"
     if SCRAPER_BROWSER == "cdp":
         if CDP_EPHEMERAL:
             return "cdp_ephemeral"
@@ -243,6 +265,7 @@ class ScrapeSession:
         uses_camoufox: bool = False,
         camoufox_cm=None,
         release_callback=None,
+        pool_entry=None,
     ):
         self.context = context
         self.ephemeral = ephemeral
@@ -254,6 +277,7 @@ class ScrapeSession:
         self.uses_camoufox = uses_camoufox
         self.camoufox_cm = camoufox_cm
         self.release_callback = release_callback
+        self.pool_entry = pool_entry
 
     async def close(self):
         pooled_camoufox = (
@@ -308,6 +332,11 @@ class ScrapeSession:
                 await self.release_callback()
             except Exception as release_err:
                 logger.warning(f"Error releasing browser pool slot: {release_err}")
+
+        if pooled_camoufox and self.context:
+            closed = await close_orphan_pages(self.context)
+            if closed:
+                logger.info("Closed %d orphan Camoufox page(s) after scrape", closed)
 
         if self.uses_camoufox or self.uses_cdp:
             return
@@ -405,11 +434,15 @@ async def open_camoufox_session(
         viewport={"width": 1280, "height": 800},
     )
 
-    release_state = {"recycle": False}
+    release_state = {"recycle": False, "reason": ""}
 
     async def _release_pool_slot():
         if _camoufox_pool is not None:
-            await _camoufox_pool.release(pool_entry, recycle=release_state["recycle"])
+            await _camoufox_pool.release(
+                pool_entry,
+                recycle=release_state["recycle"],
+                reason=release_state.get("reason") or "",
+            )
 
     session = ScrapeSession(
         context,
@@ -418,6 +451,7 @@ async def open_camoufox_session(
         uses_camoufox=True,
         owned_context=True,
         release_callback=_release_pool_slot,
+        pool_entry=pool_entry,
     )
     session.queue_wait_ms = queue_wait_ms  # type: ignore[attr-defined]
     session._pool_release_state = release_state  # type: ignore[attr-defined]
@@ -628,6 +662,7 @@ class ScrapeTiming(BaseModel):
     sessionOpenMs: int = 0
     navigationMs: int = 0
     cloudflareDetectMs: int = 0
+    challengeHandlerMs: int = 0
     profileWaitMs: int = 0
     postProcessMs: int = 0
     teardownMs: int = 0
@@ -640,6 +675,7 @@ class ScrapeResponseData(BaseModel):
     markdown: Optional[str] = None
     screenshot: Optional[str] = None
     usedProxy: bool = False
+    usedPydollFallback: bool = False
     responseTimeMs: int = 0
     siteProfile: Optional[str] = None
     sessionId: Optional[str] = None
@@ -873,13 +909,15 @@ def prepare_scrape_response(
 def _log_scrape_phases(url: str, timing: ScrapeTiming, total_ms: int) -> None:
     logger.info(
         "scrape phase complete url=%s total_ms=%d queue_wait_ms=%d session_open_ms=%d "
-        "navigation_ms=%d cloudflare_detect_ms=%d profile_wait_ms=%d post_process_ms=%d teardown_ms=%d cache_hit=%s",
+        "navigation_ms=%d cloudflare_detect_ms=%d challenge_handler_ms=%d profile_wait_ms=%d "
+        "post_process_ms=%d teardown_ms=%d cache_hit=%s",
         url,
         total_ms,
         timing.queueWaitMs,
         timing.sessionOpenMs,
         timing.navigationMs,
         timing.cloudflareDetectMs,
+        timing.challengeHandlerMs,
         timing.profileWaitMs,
         timing.postProcessMs,
         timing.teardownMs,
@@ -1193,79 +1231,170 @@ async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) 
             session = None
             page = None
             timing = ScrapeTiming()
+            used_pydoll_fallback = SCRAPER_BROWSER == "pydoll"
             try:
-                session_open_start = time.time()
-                session = await open_scrape_session(
-                    use_proxy=should_use_proxy,
-                    target_host=target_host,
-                    storage_state=storage_state,
-                    proxy_id=proxy_id,
-                    pool_type=req.proxyPoolType,
-                )
-                timing.sessionOpenMs = int((time.time() - session_open_start) * 1000)
-                timing.queueWaitMs = int(getattr(session, "queue_wait_ms", 0) or 0)
-                context = session.context
-                page = context.pages[0] if context.pages else await context.new_page()
-
-                page.set_default_navigation_timeout(req.timeout)
-                page.set_default_timeout(req.timeout)
-
-                logger.info(
-                    "Navigating to %s (profile=%s, proxy=%s, proxy_attempt %d/%d, retry %d/%d)...",
-                    req.url,
-                    profile_name,
-                    should_use_proxy,
-                    attempt_idx + 1,
-                    len(proxy_attempt_list),
-                    retry_idx + 1,
-                    SCRAPER_RETRY_MAX,
-                )
-                nav_start = time.time()
-                response = await page.goto(req.url, wait_until=wait_until)
-                timing.navigationMs = int((time.time() - nav_start) * 1000)
-                if not response:
-                    raise Exception("Page navigation returned no response object.")
-                if response.status >= 400:
-                    logger.warning("Target site returned status: %s", response.status)
-
-                detect_start = time.time()
-                cloudflare_state = await detect_cloudflare_state(page, status_code=response.status)
-                if is_access_protected_state(cloudflare_state):
-                    cf_wait_ms = min(req.timeout, 90000 if is_twitchtracker else 30000)
-                    cloudflare_state = await wait_for_cloudflare_resolution(
-                        page, response.status, cf_wait_ms
-                    )
-                timing.cloudflareDetectMs = int((time.time() - detect_start) * 1000)
-                protection = build_protection_payload(cloudflare_state)
-                if is_access_protected_state(cloudflare_state):
-                    last_error = "cloudflare_challenge_or_block"
-                    logger.warning(
-                        "%s (proxy=%s, retry %d/%d) — will humanize-retry",
-                        last_error,
+                if SCRAPER_BROWSER == "pydoll":
+                    proxy_config = build_proxy_config(
                         should_use_proxy,
+                        target_host,
+                        proxy_id=proxy_id,
+                        pool_type=req.proxyPoolType,
+                    )
+                    tt_timeout = max(req.timeout, 90000 if is_twitchtracker else req.timeout)
+                    pydoll_result = await fetch_with_pydoll(
+                        req.url,
+                        headless=HEADLESS,
+                        cdp_url=PYDOLL_CDP_URL or CDP_URL,
+                        proxy_config=proxy_config,
+                        timeout_ms=tt_timeout,
+                        stream_id=stream_id,
+                    )
+                    timing.challengeHandlerMs = pydoll_result.challenge_handler_ms
+                    timing.navigationMs = timing.challengeHandlerMs
+                    if pydoll_result.error:
+                        raise Exception(pydoll_result.error)
+                    cloudflare_state = pydoll_result.cloudflare_state
+                    protection = build_protection_payload(cloudflare_state)
+                    if is_access_protected_state(cloudflare_state):
+                        last_error = "cloudflare_challenge_or_block"
+                        logger.warning(
+                            "Pydoll scrape still protected (state=%s, proxy=%s, retry %d/%d)",
+                            cloudflare_state,
+                            should_use_proxy,
+                            retry_idx + 1,
+                            SCRAPER_RETRY_MAX,
+                        )
+                        continue
+                    html_content = pydoll_result.html
+                else:
+                    session_open_start = time.time()
+                    session = await open_scrape_session(
+                        use_proxy=should_use_proxy,
+                        target_host=target_host,
+                        storage_state=storage_state,
+                        proxy_id=proxy_id,
+                        pool_type=req.proxyPoolType,
+                    )
+                    timing.sessionOpenMs = int((time.time() - session_open_start) * 1000)
+                    timing.queueWaitMs = int(getattr(session, "queue_wait_ms", 0) or 0)
+                    context = session.context
+                    if session.uses_camoufox and not session.ephemeral:
+                        orphan_closed = await close_orphan_pages(context)
+                        if orphan_closed:
+                            logger.info(
+                                "Closed %d stale Camoufox page(s) before scrape",
+                                orphan_closed,
+                            )
+                    page = await context.new_page()
+
+                    page.set_default_navigation_timeout(req.timeout)
+                    page.set_default_timeout(req.timeout)
+
+                    logger.info(
+                        "Navigating to %s (profile=%s, proxy=%s, proxy_attempt %d/%d, retry %d/%d)...",
+                        req.url,
+                        profile_name,
+                        should_use_proxy,
+                        attempt_idx + 1,
+                        len(proxy_attempt_list),
                         retry_idx + 1,
                         SCRAPER_RETRY_MAX,
                     )
-                    continue
+                    nav_start = time.time()
+                    response = await page.goto(req.url, wait_until=wait_until)
+                    timing.navigationMs = int((time.time() - nav_start) * 1000)
+                    if not response:
+                        raise Exception("Page navigation returned no response object.")
+                    if response.status >= 400:
+                        logger.warning("Target site returned status: %s", response.status)
 
-                await maybe_enable_resource_blocking(page, profile_name, cloudflare_state)
+                    detect_start = time.time()
+                    cloudflare_state = await detect_cloudflare_state(page, status_code=response.status)
+                    if is_access_protected_state(cloudflare_state):
+                        cf_wait_ms = min(req.timeout, 90000 if is_twitchtracker else 30000)
+                        cloudflare_state = await wait_for_cloudflare_resolution(
+                            page, response.status, cf_wait_ms
+                        )
+                    timing.cloudflareDetectMs = int((time.time() - detect_start) * 1000)
+                    protection = build_protection_payload(cloudflare_state)
+                    if is_access_protected_state(cloudflare_state):
+                        if CHALLENGE_FALLBACK_ENABLED:
+                            logger.info(
+                                "Passive Cloudflare wait failed; attempting Pydoll challenge handler for %s",
+                                req.url,
+                            )
+                            if page:
+                                try:
+                                    await page.close()
+                                except Exception:
+                                    pass
+                                page = None
+                            if session:
+                                await session.close()
+                                session = None
+                            proxy_config = build_proxy_config(
+                                should_use_proxy,
+                                target_host,
+                                proxy_id=proxy_id,
+                                pool_type=req.proxyPoolType,
+                            )
+                            challenge_start = time.time()
+                            pydoll_result = await fetch_with_pydoll(
+                                req.url,
+                                headless=HEADLESS,
+                                cdp_url=PYDOLL_CDP_URL or CDP_URL,
+                                proxy_config=proxy_config,
+                                timeout_ms=max(req.timeout, 90000 if is_twitchtracker else req.timeout),
+                                stream_id=stream_id,
+                            )
+                            timing.challengeHandlerMs = int((time.time() - challenge_start) * 1000)
+                            used_pydoll_fallback = True
+                            if pydoll_result.error:
+                                last_error = pydoll_result.error
+                                continue
+                            cloudflare_state = pydoll_result.cloudflare_state
+                            protection = build_protection_payload(cloudflare_state)
+                            if is_access_protected_state(cloudflare_state):
+                                last_error = "cloudflare_challenge_or_block"
+                                logger.warning(
+                                    "Pydoll fallback still protected (state=%s, proxy=%s, retry %d/%d)",
+                                    cloudflare_state,
+                                    should_use_proxy,
+                                    retry_idx + 1,
+                                    SCRAPER_RETRY_MAX,
+                                )
+                                continue
+                            html_content = pydoll_result.html
+                        else:
+                            last_error = "cloudflare_challenge_or_block"
+                            logger.warning(
+                                "%s (proxy=%s, retry %d/%d) — will humanize-retry",
+                                last_error,
+                                should_use_proxy,
+                                retry_idx + 1,
+                                SCRAPER_RETRY_MAX,
+                            )
+                            continue
+                    else:
+                        await maybe_enable_resource_blocking(page, profile_name, cloudflare_state)
 
-                wait_start = time.time()
-                await wait_after_navigation(page, profile, ctx)
-                timing.profileWaitMs = int((time.time() - wait_start) * 1000)
+                        wait_start = time.time()
+                        await wait_after_navigation(page, profile, ctx)
+                        timing.profileWaitMs = int((time.time() - wait_start) * 1000)
 
-                post_start = time.time()
-                try:
-                    html_content = await page.content()
-                except Exception as content_err:
-                    logger.warning("Failed to get page content: %s", content_err)
-                    try:
-                        await page.wait_for_load_state("load", timeout=5000)
-                    except Exception:
-                        pass
-                    html_content = await page.content()
+                        post_start = time.time()
+                        try:
+                            html_content = await page.content()
+                        except Exception as content_err:
+                            logger.warning("Failed to get page content: %s", content_err)
+                            try:
+                                await page.wait_for_load_state("load", timeout=5000)
+                            except Exception:
+                                pass
+                            html_content = await page.content()
 
-                html_content = await post_process_html(html_content, page, profile, ctx)
+                        html_content = await post_process_html(html_content, page, profile, ctx)
+                        timing.postProcessMs = int((time.time() - post_start) * 1000)
 
                 if ALLOW_MOCK_FALLBACK and is_twitchtracker:
                     if stream_id:
@@ -1327,16 +1456,16 @@ async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) 
                     continue
 
                 screenshot_b64 = None
-                if "screenshot" in requested_formats or shot_fmt in ("png", "jpeg", "jpg"):
+                if page and ("screenshot" in requested_formats or shot_fmt in ("png", "jpeg", "jpg")):
                     shot_type = "jpeg" if shot_fmt in ("jpeg", "jpg") else "png"
                     shot_bytes = await page.screenshot(type=shot_type, full_page=True)
                     screenshot_b64 = base64.b64encode(shot_bytes).decode("ascii")
 
-                timing.postProcessMs = int((time.time() - post_start) * 1000)
                 total_ms = int((time.time() - start_time) * 1000)
 
                 response_data = ScrapeResponseData(
                     usedProxy=should_use_proxy,
+                    usedPydollFallback=used_pydoll_fallback,
                     responseTimeMs=total_ms,
                     siteProfile=profile_name,
                     sessionId=session_id,
@@ -1371,16 +1500,30 @@ async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) 
 
                 _log_scrape_phases(req.url, timing, total_ms)
                 logger.info("Successfully scraped URL: %s in %sms", req.url, total_ms)
+                pool_entry = getattr(session, "pool_entry", None)
+                if pool_entry is not None:
+                    pool_entry.record_success()
                 return ScrapeResponse(success=True, data=response_data)
 
             except HTTPException:
                 raise
             except Exception as e:
                 last_error = str(e)
-                if session and is_browser_dead_error(e):
-                    pool_state = getattr(session, "_pool_release_state", None)
+                pool_entry = getattr(session, "pool_entry", None) if session else None
+                pool_state = getattr(session, "_pool_release_state", None) if session else None
+                if session and is_browser_retire_error(e):
+                    reason = _pool_recycle_reason(e)
                     if isinstance(pool_state, dict):
                         pool_state["recycle"] = True
+                        pool_state["reason"] = reason
+                    if pool_entry is not None and _camoufox_pool is not None:
+                        if pool_entry.record_failure(
+                            reason,
+                            max_failures=_camoufox_pool._retire_after_failures,
+                        ):
+                            if isinstance(pool_state, dict):
+                                pool_state["recycle"] = True
+                                pool_state["reason"] = "failure_threshold"
                 logger.warning(
                     "Scrape attempt failed (proxy=%s, retry %d/%d): %s",
                     should_use_proxy,
@@ -1391,10 +1534,7 @@ async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) 
             finally:
                 teardown_start = time.time()
                 if page:
-                    try:
-                        await page.close()
-                    except Exception as close_err:
-                        logger.warning("Error closing page: %s", close_err)
+                    await close_page_safely(page)
                 if session:
                     await session.close()
                 if timing.sessionOpenMs or timing.navigationMs:
@@ -1482,7 +1622,7 @@ def get_stream_detail_page(login: str, stream_id: str):
 
 @app.get("/health")
 def health():
-    return {
+    payload = {
         "status": "ok",
         "browser": SCRAPER_BROWSER,
         "mode": scraper_mode(),
@@ -1498,8 +1638,25 @@ def health():
         "browser_pool_size": SCRAPER_BROWSER_POOL_SIZE,
         "context_ttl_requests": SCRAPER_CONTEXT_TTL_REQUESTS,
         "browser_ttl_seconds": SCRAPER_BROWSER_TTL_SECONDS,
+        "browser_retire_after_failures": SCRAPER_BROWSER_RETIRE_AFTER_FAILURES,
         "resource_blocking": SCRAPER_BLOCK_RESOURCES,
+        "challenge_fallback_enabled": CHALLENGE_FALLBACK_ENABLED,
+        "pydoll_cdp_url": PYDOLL_CDP_URL or CDP_URL or "",
     }
+    if _camoufox_pool is not None:
+        payload["camoufox_pool"] = _camoufox_pool.stats()
+        entries = payload["camoufox_pool"].get("entries") or []
+        payload["functional_degraded"] = any(
+            (entry.get("consecutive_failures") or 0) > 0 for entry in entries
+        )
+    else:
+        payload["functional_degraded"] = False
+    return payload
+
+
+@app.get("/healthz")
+def healthz():
+    return health()
 
 
 @app.post("/v2/prepare")
