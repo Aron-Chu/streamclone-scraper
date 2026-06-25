@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && python -m camoufox fetch
 
 # Copy app files
-COPY main.py site_profiles.py proxy_pool.py protection.py browser_pool.py profile_sync.py sessions.py scrape_cache.py orchestrator.py worker_agent.py import_session.py benchmark_browsers.py benchmark_scrape.py test_site_profiles.py ./
+COPY main.py site_profiles.py proxy_pool.py protection.py browser_lifecycle.py browser_pool.py profile_sync.py sessions.py scrape_cache.py orchestrator.py worker_agent.py import_session.py benchmark_browsers.py benchmark_scrape.py test_site_profiles.py ./
 COPY scripts ./scripts
 
 # Expose target port
