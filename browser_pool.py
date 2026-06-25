@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 from browser_lifecycle import should_retire_after_failures
-from profile_sync import clear_firefox_profile_locks, pool_profile_dir
+from profile_sync import clear_firefox_profile_locks, pool_profile_dir, reset_pooled_profile_dir, should_reset_profile_on_recycle
 
 logger = logging.getLogger("scraper.browser_pool")
 
@@ -117,7 +117,7 @@ class CamoufoxBrowserPool:
                 entry.consecutive_failures,
                 entry.contexts_served,
             )
-            entry = await self._recycle_entry(entry)
+            entry = await self._recycle_entry(entry, reason=reason or entry.last_retire_reason or "not_alive")
         await self._queue.put(entry)
 
     async def _entry_alive(self, entry: CamoufoxPoolEntry) -> bool:
@@ -144,7 +144,7 @@ class CamoufoxBrowserPool:
             await self.start()
         entry, wait_ms = await self.acquire()
         if self._entry_expired(entry) or not await self._entry_alive(entry):
-            entry = await self._recycle_entry(entry)
+            entry = await self._recycle_entry(entry, reason=reason or entry.last_retire_reason or "not_alive")
         entry.contexts_served += 1
         return entry.browser, entry, wait_ms
 
@@ -180,8 +180,17 @@ class CamoufoxBrowserPool:
         except Exception:
             pass
 
-    async def _recycle_entry(self, entry: CamoufoxPoolEntry) -> CamoufoxPoolEntry:
+    async def _recycle_entry(self, entry: CamoufoxPoolEntry, *, reason: str = "") -> CamoufoxPoolEntry:
+        import os
+
         await self._close_entry(entry)
+        if should_reset_profile_on_recycle(reason):
+            base_dir = os.environ.get(
+                "CAMOUFOX_PERSISTENT_PROFILE",
+                os.environ.get("BROWSER_PROFILE_DIR", "/data/camoufox-profile"),
+            )
+            profile_dir = pool_profile_dir(base_dir, self.size, entry.index)
+            reset_pooled_profile_dir(profile_dir, reason=reason or entry.last_retire_reason or "recycle")
         new_entry = await self._launch_entry(entry.index)
         if entry.last_retire_reason:
             new_entry.retire_count = entry.retire_count

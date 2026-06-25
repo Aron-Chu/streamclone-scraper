@@ -26,6 +26,7 @@ from browser_pool import CamoufoxBrowserPool
 from browser_lifecycle import (
     close_orphan_pages,
     close_page_safely,
+    classify_browser_error,
     is_browser_retire_error,
 )
 from profile_sync import (
@@ -119,12 +120,12 @@ def is_browser_dead_error(err: Exception | str) -> bool:
 
 
 def _pool_recycle_reason(err: Exception | str) -> str:
-    text = str(err).lower()
-    if "window is null" in text:
+    reason = classify_browser_error(err)
+    if reason == "window_null_new_page":
         return "window_null"
-    if "browser has been closed" in text or "target page, context or browser has been closed" in text:
+    if reason == "browser_closed":
         return "browser_closed"
-    if "launch timeout" in text or "failed to launch" in text:
+    if reason == "launch_timeout":
         return "launch_timeout"
     return "browser_retire"
 

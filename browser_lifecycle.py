@@ -47,6 +47,20 @@ def should_retire_after_failures(consecutive_failures: int, *, max_failures: int
     return consecutive_failures >= max(1, max_failures)
 
 
+def classify_browser_error(err: Exception | str) -> str:
+    """Map browser lifecycle failures to structured recycle reasons."""
+    text = str(err).lower()
+    if "window is null" in text or "browser.newpage" in text:
+        return "window_null_new_page"
+    if "target page, context or browser has been closed" in text or "browser has been closed" in text:
+        return "browser_closed"
+    if "launch timeout" in text or "failed to launch" in text:
+        return "launch_timeout"
+    if is_browser_retire_error(err):
+        return "browser_retire"
+    return "browser_error"
+
+
 async def close_orphan_pages(context: Any, *, exclude: Any = None) -> int:
     """Close all pages on a persistent context except an optional excluded page."""
     if context is None:

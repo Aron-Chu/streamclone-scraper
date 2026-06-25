@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from browser_lifecycle import (
+    classify_browser_error,
     close_orphan_pages,
     close_page_safely,
     is_browser_dead_error,
@@ -26,6 +27,14 @@ class BrowserLifecycleTests(unittest.TestCase):
 
     def test_retire_error_benign_not_matched(self):
         self.assertFalse(is_browser_retire_error("cloudflare_challenge_or_block"))
+
+    def test_classify_window_null_new_page(self):
+        err = "BrowserContext.new_page: Protocol error (Browser.newPage): window is null"
+        self.assertEqual(classify_browser_error(err), "window_null_new_page")
+
+    def test_classify_browser_closed(self):
+        err = "BrowserContext.new_page: Target page, context or browser has been closed"
+        self.assertEqual(classify_browser_error(err), "browser_closed")
 
     def test_should_retire_after_failures(self):
         self.assertFalse(should_retire_after_failures(2, max_failures=3))
