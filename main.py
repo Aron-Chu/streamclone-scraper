@@ -33,6 +33,7 @@ from profile_sync import (
     camoufox_profile_lock,
     clear_firefox_profile_locks,
     is_profile_lock_error,
+    should_use_isolated_camoufox_for_profile,
 )
 from challenge_handler import PYDOLL_CDP_URL, fetch_with_pydoll
 from protection import (
@@ -110,6 +111,9 @@ SCRAPER_TWITCHTRACKER_BLOCK_CSS = os.environ.get("SCRAPER_TWITCHTRACKER_BLOCK_CS
 SCRAPER_BROWSER_RETIRE_AFTER_FAILURES = max(
     1, int(os.environ.get("SCRAPER_BROWSER_RETIRE_AFTER_FAILURES", "3"))
 )
+SCRAPER_TWITCHTRACKER_ISOLATED_BROWSER = os.environ.get(
+    "SCRAPER_TWITCHTRACKER_ISOLATED_BROWSER", "true"
+).lower() in ("1", "true", "yes")
 SCRAPER_RETRY_MAX = max(1, int(os.environ.get("SCRAPER_RETRY_MAX", "3")))
 SCRAPER_RETRY_MIN_MS = max(0, int(os.environ.get("SCRAPER_RETRY_MIN_MS", "2000")))
 SCRAPER_RETRY_MAX_MS = max(SCRAPER_RETRY_MIN_MS, int(os.environ.get("SCRAPER_RETRY_MAX_MS", "12000")))
@@ -312,15 +316,32 @@ class ScrapeSession:
                     pass
 
         if self.profile_dir and os.path.isdir(self.profile_dir):
+            logger.info(
+                "cleanup_start scrape_mode=%s profile_path=%s",
+                getattr(self, "scrape_mode", "unknown"),
+                self.profile_dir,
+            )
             try:
                 shutil.rmtree(self.profile_dir, ignore_errors=True)
+                logger.info(
+                    "cleanup_ok scrape_mode=%s profile_path=%s",
+                    getattr(self, "scrape_mode", "unknown"),
+                    self.profile_dir,
+                )
             except Exception as cleanup_err:
                 logger.warning(f"Error removing CDP profile dir: {cleanup_err}")
 
         if self.camoufox_cm:
+            logger.info(
+                "cleanup_start scrape_mode=%s",
+                getattr(self, "scrape_mode", "unknown"),
+            )
             try:
                 await self.camoufox_cm.__aexit__(None, None, None)
-                logger.info("Closed Camoufox browser (resources released).")
+                logger.info(
+                    "cleanup_ok scrape_mode=%s",
+                    getattr(self, "scrape_mode", "unknown"),
+                )
             except Exception as close_err:
                 logger.warning(f"Error closing Camoufox: {close_err}")
             if getattr(self, "_camoufox_slot_held", False):
@@ -353,6 +374,63 @@ class ScrapeSession:
                 await self.context.close()
             except Exception as close_err:
                 logger.warning(f"Error closing browser context: {close_err}")
+
+
+async def open_camoufox_isolated_session(
+    *,
+    site_profile_name: str,
+    use_proxy: bool = True,
+    target_host: str = "",
+    proxy_config: Optional[Dict[str, Any]] = None,
+    proxy_id: Optional[str] = None,
+    pool_type: Optional[str] = None,
+) -> ScrapeSession:
+    """Fresh non-persistent Camoufox per scrape — avoids pooled /data/camoufox-profile."""
+    from camoufox.async_api import AsyncCamoufox
+
+    if proxy_config is None:
+        proxy_config = build_proxy_config(
+            use_proxy, target_host, proxy_id=proxy_id, pool_type=pool_type
+        )
+
+    queue_start = time.time()
+    await _camoufox_semaphore.acquire()
+    queue_wait_ms = int((time.time() - queue_start) * 1000)
+    scrape_mode = "ephemeral"
+    logger.info(
+        "Camoufox isolated session scrape_mode=%s site=%s profile_path=none queue_wait_ms=%d max_concurrent=%d",
+        scrape_mode,
+        site_profile_name,
+        queue_wait_ms,
+        SCRAPER_MAX_CONCURRENT,
+    )
+
+    camoufox_cm = AsyncCamoufox(headless=HEADLESS, geoip=CAMOUFOX_GEOIP)
+    try:
+        browser = await camoufox_cm.__aenter__()
+    except Exception as launch_err:
+        _camoufox_semaphore.release()
+        logger.warning(
+            "new_page_failed scrape_mode=%s reason=launch_error err=%s",
+            scrape_mode,
+            launch_err,
+        )
+        raise
+
+    context = browser if hasattr(browser, "new_page") else await browser.new_context()
+    session = ScrapeSession(
+        context,
+        ephemeral=True,
+        uses_cdp=False,
+        uses_camoufox=True,
+        camoufox_cm=camoufox_cm,
+        owned_context=False,
+        profile_dir=None,
+    )
+    session._camoufox_slot_held = True  # type: ignore[attr-defined]
+    session.queue_wait_ms = queue_wait_ms  # type: ignore[attr-defined]
+    session.scrape_mode = scrape_mode  # type: ignore[attr-defined]
+    return session
 
 
 async def open_camoufox_session(
@@ -466,6 +544,7 @@ async def open_scrape_session(
     storage_state: Optional[Dict[str, Any]] = None,
     proxy_id: Optional[str] = None,
     pool_type: Optional[str] = None,
+    site_profile_name: str = "generic",
 ) -> ScrapeSession:
     global warm_persistent_context
 
@@ -473,6 +552,15 @@ async def open_scrape_session(
         proxy_config = build_proxy_config(use_proxy, target_host, proxy_id=proxy_id, pool_type=pool_type)
 
     if SCRAPER_BROWSER == "camoufox":
+        if should_use_isolated_camoufox_for_profile(site_profile_name):
+            return await open_camoufox_isolated_session(
+                site_profile_name=site_profile_name,
+                use_proxy=use_proxy,
+                target_host=target_host,
+                proxy_config=proxy_config,
+                proxy_id=proxy_id,
+                pool_type=pool_type,
+            )
         return await open_camoufox_session(
             use_proxy=use_proxy,
             target_host=target_host,
@@ -1275,10 +1363,15 @@ async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) 
                         storage_state=storage_state,
                         proxy_id=proxy_id,
                         pool_type=req.proxyPoolType,
+                        site_profile_name=profile_name,
                     )
                     timing.sessionOpenMs = int((time.time() - session_open_start) * 1000)
                     timing.queueWaitMs = int(getattr(session, "queue_wait_ms", 0) or 0)
                     context = session.context
+                    scrape_mode = getattr(session, "scrape_mode", "pooled")
+                    profile_path = session.profile_dir or (
+                        "none" if scrape_mode == "ephemeral" else CAMOUFOX_PROFILE_DIR
+                    )
                     if session.uses_camoufox and not session.ephemeral:
                         orphan_closed = await close_orphan_pages(context)
                         if orphan_closed:
@@ -1286,7 +1379,24 @@ async def _scrape_endpoint_impl(req: ScrapeRequest, profile, profile_name: str) 
                                 "Closed %d stale Camoufox page(s) before scrape",
                                 orphan_closed,
                             )
-                    page = await context.new_page()
+                    logger.info(
+                        "new_page_start scrape_mode=%s profile_path=%s site=%s",
+                        scrape_mode,
+                        profile_path,
+                        profile_name,
+                    )
+                    try:
+                        page = await context.new_page()
+                    except Exception as new_page_err:
+                        reason = classify_browser_error(new_page_err)
+                        logger.warning(
+                            "new_page_failed scrape_mode=%s reason=%s err=%s",
+                            scrape_mode,
+                            reason,
+                            new_page_err,
+                        )
+                        raise
+                    logger.info("new_page_ok scrape_mode=%s site=%s", scrape_mode, profile_name)
 
                     page.set_default_navigation_timeout(req.timeout)
                     page.set_default_timeout(req.timeout)

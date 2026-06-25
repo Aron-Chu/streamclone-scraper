@@ -63,6 +63,14 @@ def should_reset_profile_on_recycle(reason: str) -> bool:
     return any(marker in text for marker in markers)
 
 
+def should_use_isolated_camoufox_for_profile(profile_name: str) -> bool:
+    """TwitchTracker scrapes bypass the shared pooled /data/camoufox-profile path."""
+    flag = os.environ.get("SCRAPER_TWITCHTRACKER_ISOLATED_BROWSER", "true").lower()
+    if flag in ("0", "false", "no", "off"):
+        return False
+    return (profile_name or "").lower() == "twitchtracker"
+
+
 def reset_pooled_profile_dir(profile_dir: str, *, reason: str = "") -> bool:
     """Remove a corrupted pooled Camoufox profile directory before relaunch."""
     if not profile_dir or not os.path.isdir(profile_dir):
